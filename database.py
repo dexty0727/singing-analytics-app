@@ -1,0 +1,275 @@
+# database.py
+"""
+Database layer for the exact structured UI.
+
+Fix included:
+- get_all_note_stats() no longer orders by note_stats.created_at
+- This avoids the error:
+  column note_stats.created_at does not exist
+
+The app expects these functions:
+
+- save_analysis
+- compare_latest_to_previous
+- get_all_takes
+- get_all_songs
+- get_all_note_stats
+- delete_song
+"""
+
+import os
+import streamlit as st
+from dotenv import load_dotenv
+from supabase import create_client
+
+
+load_dotenv()
+def get_secret_value(key):
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        pass
+
+    return os.getenv(key)
+
+
+SUPABASE_URL = get_secret_value("SUPABASE_URL")
+SUPABASE_KEY = get_secret_value("SUPABASE_KEY")
+
+
+def get_client():
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError("Supabase is not configured. Add SUPABASE_URL and SUPABASE_KEY to your .env file.")
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
+
+
+def _normalize_artist(artist):
+    artist = (artist or "").strip()
+    return artist if artist else None
+
+
+def get_or_create_song(song_name, artist=None):
+    client = get_client()
+
+    song_name = (song_name or "").strip()
+    artist = _normalize_artist(artist)
+
+    if not song_name:
+        raise ValueError("Song name is required.")
+
+    query = client.table("songs").select("*").eq("song_name", song_name)
+
+    if artist:
+        query = query.eq("artist", artist)
+    else:
+        query = query.is_("artist", "null")
+
+    existing = query.limit(1).execute().data
+
+    if existing:
+        return existing[0]
+
+    payload = {
+        "song_name": song_name,
+        "artist": artist,
+    }
+
+    response = client.table("songs").insert(payload).execute()
+    return response.data[0]
+
+
+def save_analysis(song_name, artist, practice_date, take_number, file_name, report):
+    client = get_client()
+
+    song = get_or_create_song(song_name, artist)
+
+    summary = report.get("summary", {})
+    note_stats = report.get("note_stats", [])
+    pitch_events = report.get("pitch_events", [])
+    coach_tips = report.get("coach_tips", [])
+
+    payload = {
+        "song_id": song["id"],
+        "practice_date": str(practice_date),
+        "take_number": int(take_number),
+        "file_name": file_name,
+
+        "pitch_accuracy_score": summary.get("pitch_accuracy_score"),
+        "avg_error_cents": summary.get("avg_error_cents"),
+        "median_error_cents": summary.get("median_error_cents"),
+        "percent_within_20_cents": summary.get("percent_within_20_cents"),
+        "percent_within_30_cents": summary.get("percent_within_30_cents"),
+
+        "wobble_score": summary.get("wobble_score"),
+        "stable_percent": summary.get("stable_percent"),
+        "moderate_wobble_percent": summary.get("moderate_wobble_percent"),
+        "heavy_wobble_percent": summary.get("heavy_wobble_percent"),
+
+        "sharp_percent": summary.get("sharp_percent"),
+        "flat_percent": summary.get("flat_percent"),
+        "vocal_range_low": summary.get("vocal_range_low"),
+        "vocal_range_high": summary.get("vocal_range_high"),
+
+        "coach_tips": coach_tips,
+    }
+
+    take_response = client.table("takes").insert(payload).execute()
+    saved_take = take_response.data[0]
+    take_id = saved_take["id"]
+
+    if note_stats:
+        note_payload = []
+
+        for item in note_stats:
+            note_payload.append({
+                "take_id": take_id,
+                "note": item.get("note"),
+                "count": item.get("count"),
+                "avg_error_cents": item.get("avg_error_cents"),
+                "median_error_cents": item.get("median_error_cents"),
+                "sharp_percent": item.get("sharp_percent"),
+                "flat_percent": item.get("flat_percent"),
+                "within_20_percent": item.get("within_20_percent"),
+                "within_30_percent": item.get("within_30_percent"),
+            })
+
+        client.table("note_stats").insert(note_payload).execute()
+
+    if pitch_events:
+        event_payload = []
+
+        for item in pitch_events:
+            event_payload.append({
+                "take_id": take_id,
+                "time": item.get("time"),
+                "note": item.get("note"),
+                "frequency": item.get("frequency"),
+                "target_frequency": item.get("target_frequency"),
+                "cents_error": item.get("cents_error"),
+                "abs_error_cents": item.get("abs_error_cents"),
+                "event_type": item.get("event_type"),
+                "severity": item.get("severity"),
+            })
+
+        client.table("pitch_events").insert(event_payload).execute()
+
+    return saved_take
+
+
+def get_all_takes():
+    client = get_client()
+
+    response = (
+        client
+        .table("takes")
+        .select("*, songs(*)")
+        .order("practice_date", desc=False)
+        .order("take_number", desc=False)
+        .execute()
+    )
+
+    return response.data or []
+
+
+def get_all_note_stats():
+    """
+    Gets all saved note stats with take and song context.
+
+    IMPORTANT:
+    Do not order by note_stats.created_at because some existing databases
+    were created without that column.
+    Sorting is handled inside app.py after the take practice_date is loaded.
+    """
+    client = get_client()
+
+    response = (
+        client
+        .table("note_stats")
+        .select("*, takes(*, songs(*))")
+        .execute()
+    )
+
+    return response.data or []
+
+
+def get_all_songs():
+    client = get_client()
+
+    response = (
+        client
+        .table("songs")
+        .select("*")
+        .order("created_at", desc=True)
+        .execute()
+    )
+
+    return response.data or []
+
+
+def compare_latest_to_previous(song_name, artist=None):
+    client = get_client()
+
+    song_name = (song_name or "").strip()
+    artist = _normalize_artist(artist)
+
+    query = client.table("songs").select("*").eq("song_name", song_name)
+
+    if artist:
+        query = query.eq("artist", artist)
+    else:
+        query = query.is_("artist", "null")
+
+    songs = query.limit(1).execute().data
+
+    if not songs:
+        return None
+
+    song = songs[0]
+
+    takes = (
+        client
+        .table("takes")
+        .select("*")
+        .eq("song_id", song["id"])
+        .order("practice_date", desc=False)
+        .order("take_number", desc=False)
+        .execute()
+        .data
+        or []
+    )
+
+    if len(takes) < 2:
+        return None
+
+    previous = takes[-2]
+    latest = takes[-1]
+
+    def diff(field):
+        try:
+            return round(float(latest.get(field) or 0) - float(previous.get(field) or 0), 1)
+        except Exception:
+            return 0
+
+    return {
+        "pitch_accuracy_change": diff("pitch_accuracy_score"),
+        "avg_error_change": diff("avg_error_cents"),
+        "wobble_score_change": diff("wobble_score"),
+        "stable_percent_change": diff("stable_percent"),
+    }
+
+
+def delete_song(song_id):
+    client = get_client()
+
+    takes = client.table("takes").select("id").eq("song_id", song_id).execute().data or []
+    take_ids = [take["id"] for take in takes]
+
+    for take_id in take_ids:
+        client.table("note_stats").delete().eq("take_id", take_id).execute()
+        client.table("pitch_events").delete().eq("take_id", take_id).execute()
+
+    client.table("takes").delete().eq("song_id", song_id).execute()
+    client.table("songs").delete().eq("id", song_id).execute()
+
+    return True
