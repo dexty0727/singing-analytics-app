@@ -1,29 +1,27 @@
 # database.py
 """
-Database layer for the exact structured UI.
+Database layer for Singing Analytics Coach.
 
-Fix included:
-- get_all_note_stats() no longer orders by note_stats.created_at
-- This avoids the error:
-  column note_stats.created_at does not exist
+Cloud-safe fixes included:
+- Reads Supabase credentials from Streamlit secrets first, then .env locally.
+- Saves the main take even if note_stats or pitch_events insert fails.
+- get_all_note_stats() does not order by note_stats.created_at.
 
-The app expects these functions:
-
-- save_analysis
-- compare_latest_to_previous
-- get_all_takes
-- get_all_songs
-- get_all_note_stats
-- delete_song
+Why this matters:
+If Supabase note_stats schema does not exactly match database.py, the app should not crash.
+The main song/take analysis will still save.
 """
 
 import os
+
 import streamlit as st
 from dotenv import load_dotenv
 from supabase import create_client
 
 
 load_dotenv()
+
+
 def get_secret_value(key):
     try:
         if key in st.secrets:
@@ -40,13 +38,24 @@ SUPABASE_KEY = get_secret_value("SUPABASE_KEY")
 
 def get_client():
     if not SUPABASE_URL or not SUPABASE_KEY:
-        raise RuntimeError("Supabase is not configured. Add SUPABASE_URL and SUPABASE_KEY to your .env file.")
+        raise RuntimeError(
+            "Supabase is not configured. Add SUPABASE_URL and SUPABASE_KEY to Streamlit secrets."
+        )
     return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
 def _normalize_artist(artist):
     artist = (artist or "").strip()
     return artist if artist else None
+
+
+def _safe_number(value):
+    try:
+        if value is None:
+            return None
+        return float(value)
+    except Exception:
+        return None
 
 
 def get_or_create_song(song_name, artist=None):
@@ -84,10 +93,10 @@ def save_analysis(song_name, artist, practice_date, take_number, file_name, repo
 
     song = get_or_create_song(song_name, artist)
 
-    summary = report.get("summary", {})
-    note_stats = report.get("note_stats", [])
-    pitch_events = report.get("pitch_events", [])
-    coach_tips = report.get("coach_tips", [])
+    summary = report.get("summary", {}) or {}
+    note_stats = report.get("note_stats", []) or []
+    pitch_events = report.get("pitch_events", []) or []
+    coach_tips = report.get("coach_tips", []) or []
 
     payload = {
         "song_id": song["id"],
@@ -118,6 +127,8 @@ def save_analysis(song_name, artist, practice_date, take_number, file_name, repo
     saved_take = take_response.data[0]
     take_id = saved_take["id"]
 
+    # Save note-level stats if the table schema supports it.
+    # If Supabase rejects these rows, keep the main take saved and continue.
     if note_stats:
         note_payload = []
 
@@ -134,8 +145,13 @@ def save_analysis(song_name, artist, practice_date, take_number, file_name, repo
                 "within_30_percent": item.get("within_30_percent"),
             })
 
-        client.table("note_stats").insert(note_payload).execute()
+        try:
+            client.table("note_stats").insert(note_payload).execute()
+        except Exception as exc:
+            # Do not crash the app if old Supabase schema is missing a column.
+            print(f"WARNING: note_stats insert skipped: {exc}")
 
+    # Save pitch events if the table schema supports it.
     if pitch_events:
         event_payload = []
 
@@ -152,7 +168,10 @@ def save_analysis(song_name, artist, practice_date, take_number, file_name, repo
                 "severity": item.get("severity"),
             })
 
-        client.table("pitch_events").insert(event_payload).execute()
+        try:
+            client.table("pitch_events").insert(event_payload).execute()
+        except Exception as exc:
+            print(f"WARNING: pitch_events insert skipped: {exc}")
 
     return saved_take
 
@@ -175,22 +194,21 @@ def get_all_takes():
 def get_all_note_stats():
     """
     Gets all saved note stats with take and song context.
-
-    IMPORTANT:
-    Do not order by note_stats.created_at because some existing databases
-    were created without that column.
-    Sorting is handled inside app.py after the take practice_date is loaded.
+    Do not order by note_stats.created_at because some existing databases were created without that column.
     """
     client = get_client()
 
-    response = (
-        client
-        .table("note_stats")
-        .select("*, takes(*, songs(*))")
-        .execute()
-    )
-
-    return response.data or []
+    try:
+        response = (
+            client
+            .table("note_stats")
+            .select("*, takes(*, songs(*))")
+            .execute()
+        )
+        return response.data or []
+    except Exception as exc:
+        print(f"WARNING: get_all_note_stats skipped: {exc}")
+        return []
 
 
 def get_all_songs():
@@ -266,8 +284,15 @@ def delete_song(song_id):
     take_ids = [take["id"] for take in takes]
 
     for take_id in take_ids:
-        client.table("note_stats").delete().eq("take_id", take_id).execute()
-        client.table("pitch_events").delete().eq("take_id", take_id).execute()
+        try:
+            client.table("note_stats").delete().eq("take_id", take_id).execute()
+        except Exception as exc:
+            print(f"WARNING: note_stats delete skipped: {exc}")
+
+        try:
+            client.table("pitch_events").delete().eq("take_id", take_id).execute()
+        except Exception as exc:
+            print(f"WARNING: pitch_events delete skipped: {exc}")
 
     client.table("takes").delete().eq("song_id", song_id).execute()
     client.table("songs").delete().eq("id", song_id).execute()
