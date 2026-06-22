@@ -63,26 +63,83 @@ def frequency_to_note_and_error(freq):
 
 
 def load_pitch_file(file_path):
+    """
+    Loads pitch TXT/CSV file and returns:
+    - time
+    - frequency
+
+    This version supports your actual file format:
+
+    2.409070295    176.843
+    2.414875283    176.896
+
+    Meaning:
+    column 1 = time
+    column 2 = frequency/pitch
+
+    It also supports:
+    - CSV with headers
+    - CSV without headers
+    - TXT with one frequency per line
+    - TXT with two columns: time frequency
+    """
+
+    import pandas as pd
+    import numpy as np
+    from pathlib import Path
+
     path = Path(file_path)
     suffix = path.suffix.lower()
 
-    if suffix == ".csv":
-        df = pd.read_csv(path)
-    else:
-        # Try CSV first even for txt, then fallback to simple one-column text.
+    df = None
+
+    # 1. First try your actual format: whitespace/tab separated, no header.
+    try:
+        df = pd.read_csv(path, sep=r"\s+", header=None, engine="python")
+    except Exception:
+        df = None
+
+    # 2. If that fails, try normal CSV with header.
+    if df is None or df.empty:
         try:
             df = pd.read_csv(path)
-            if df.shape[1] == 1:
-                first_col = df.columns[0]
-                # If the header is actually data, reload without header.
-                try:
-                    float(first_col)
-                    df = pd.read_csv(path, header=None)
-                except Exception:
-                    pass
         except Exception:
-            df = pd.read_csv(path, header=None)
+            df = None
 
+    # 3. If that fails, try CSV without header.
+    if df is None or df.empty:
+        try:
+            df = pd.read_csv(path, header=None)
+        except Exception:
+            df = None
+
+    if df is None or df.empty:
+        raise ValueError("Could not read uploaded pitch file.")
+
+    # Case A: Your actual file format: two numeric columns, no header.
+    # column 0 = time, column 1 = frequency
+    if df.shape[1] >= 2:
+        col0 = pd.to_numeric(df.iloc[:, 0], errors="coerce")
+        col1 = pd.to_numeric(df.iloc[:, 1], errors="coerce")
+
+        # Your file has time in col0 and frequency in col1.
+        # Frequency values are usually 40-2000 Hz.
+        col1_valid_freq = ((col1 >= 40) & (col1 <= 2000)).sum()
+
+        if col1_valid_freq > 0:
+            result = pd.DataFrame()
+            result["time"] = col0
+            result["frequency"] = col1
+
+            result = result.dropna(subset=["frequency"])
+            result = result[result["frequency"] > 0].copy()
+            result = result[(result["frequency"] >= 40) & (result["frequency"] <= 2000)].copy()
+            result["time"] = result["time"].ffill().fillna(0)
+
+            if not result.empty:
+                return result.reset_index(drop=True)
+
+    # Case B: CSV with named columns.
     df.columns = [str(c).strip().lower() for c in df.columns]
 
     time_col = None
@@ -93,33 +150,57 @@ def load_pitch_file(file_path):
             time_col = candidate
             break
 
-    for candidate in ["frequency", "freq", "pitch", "hz", "f0"]:
+    for candidate in [
+        "frequency",
+        "freq",
+        "pitch",
+        "hz",
+        "f0",
+        "frequency (hz)",
+        "pitch (hz)",
+        "detected pitch",
+        "detected frequency"
+    ]:
         if candidate in df.columns:
             freq_col = candidate
             break
 
+    # Case C: one numeric column = frequency only.
     if freq_col is None:
-        # Use the first numeric-looking column.
+        numeric_columns = []
+
         for col in df.columns:
             numeric = pd.to_numeric(df[col], errors="coerce")
-            if numeric.notna().sum() > 0:
-                freq_col = col
-                break
+            valid_freq_count = ((numeric >= 40) & (numeric <= 2000)).sum()
+
+            if valid_freq_count > 0:
+                numeric_columns.append((col, valid_freq_count))
+
+        if numeric_columns:
+            numeric_columns.sort(key=lambda x: x[1], reverse=True)
+            freq_col = numeric_columns[0][0]
 
     if freq_col is None:
-        raise ValueError("Could not find a frequency/pitch column in the uploaded file.")
+        raise ValueError(
+            "Could not find a frequency/pitch column. "
+            "Expected either two columns: time frequency, or a column named frequency/pitch."
+        )
 
     result = pd.DataFrame()
     result["frequency"] = pd.to_numeric(df[freq_col], errors="coerce")
-    result = result.dropna(subset=["frequency"])
-    result = result[result["frequency"] > 0].copy()
 
     if time_col is not None:
-        result["time"] = pd.to_numeric(df.loc[result.index, time_col], errors="coerce")
+        result["time"] = pd.to_numeric(df[time_col], errors="coerce")
     else:
         result["time"] = np.arange(len(result)) * 0.05
 
-    result["time"] = result["time"].fillna(method="ffill").fillna(0)
+    result = result.dropna(subset=["frequency"])
+    result = result[result["frequency"] > 0].copy()
+    result = result[(result["frequency"] >= 40) & (result["frequency"] <= 2000)].copy()
+    result["time"] = result["time"].ffill().fillna(0)
+
+    if result.empty:
+        raise ValueError("No usable pitch values found after reading the file.")
 
     return result.reset_index(drop=True)
 
