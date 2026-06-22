@@ -1,15 +1,23 @@
 # analyzer.py
 """
-Cloud-safe pitch analyzer for Singing Analytics Coach.
+Analyzer for Singing Analytics Coach.
 
-The app calls:
+This file supports the exact previous UI, which calls:
+
     analyze_pitch_file(file_path)
 
-Works with:
-- CSV with headers: time,frequency
-- CSV without headers
-- TXT with one frequency per line
-- comma, tab, semicolon, or whitespace separated files
+Expected uploaded file:
+- .txt or .csv
+- should contain pitch/frequency data
+
+Supported columns if CSV:
+- time, frequency
+- time, pitch
+- timestamp, frequency
+- seconds, frequency
+- note/frequency optional
+
+If the file is a simple TXT with one value per line, each line is treated as a frequency.
 """
 
 import math
@@ -23,15 +31,9 @@ NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
 def frequency_to_midi(freq):
-    try:
-        freq = float(freq)
-    except Exception:
+    if freq is None or freq <= 0 or pd.isna(freq):
         return None
-
-    if freq <= 0 or pd.isna(freq):
-        return None
-
-    return 69 + 12 * math.log2(freq / 440.0)
+    return 69 + 12 * math.log2(float(freq) / 440.0)
 
 
 def midi_to_frequency(midi_note):
@@ -41,7 +43,6 @@ def midi_to_frequency(midi_note):
 def midi_to_note_name(midi_note):
     if midi_note is None:
         return "-"
-
     rounded = int(round(midi_note))
     note_name = NOTE_NAMES[rounded % 12]
     octave = (rounded // 12) - 1
@@ -50,160 +51,75 @@ def midi_to_note_name(midi_note):
 
 def frequency_to_note_and_error(freq):
     midi = frequency_to_midi(freq)
-
     if midi is None:
         return "-", None, None
 
     nearest_midi = int(round(midi))
     target_freq = midi_to_frequency(nearest_midi)
     note_name = midi_to_note_name(nearest_midi)
-
-    try:
-        cents_error = 1200 * math.log2(float(freq) / target_freq)
-    except Exception:
-        return "-", None, None
+    cents_error = 1200 * math.log2(float(freq) / target_freq)
 
     return note_name, target_freq, cents_error
 
 
-def _read_pitch_file_raw(file_path):
-    """
-    Robust parser for cloud uploads.
-    """
+def load_pitch_file(file_path):
+    path = Path(file_path)
+    suffix = path.suffix.lower()
 
-    attempts = [
-        {"sep": ",", "engine": "python", "header": 0},
-        {"sep": ",", "engine": "python", "header": None},
-        {"sep": "\t", "engine": "python", "header": 0},
-        {"sep": "\t", "engine": "python", "header": None},
-        {"sep": ";", "engine": "python", "header": 0},
-        {"sep": ";", "engine": "python", "header": None},
-        {"sep": r"\s+", "engine": "python", "header": None},
-    ]
-
-    for kwargs in attempts:
+    if suffix == ".csv":
+        df = pd.read_csv(path)
+    else:
+        # Try CSV first even for txt, then fallback to simple one-column text.
         try:
-            df = pd.read_csv(file_path, **kwargs)
-
-            if df is not None and not df.empty:
-                return df
-        except Exception:
-            pass
-
-    # Fallback: manually extract all numbers from file.
-    values = []
-
-    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            line = (
-                line.strip()
-                .replace(",", " ")
-                .replace(";", " ")
-                .replace("\t", " ")
-            )
-
-            for token in line.split():
+            df = pd.read_csv(path)
+            if df.shape[1] == 1:
+                first_col = df.columns[0]
+                # If the header is actually data, reload without header.
                 try:
-                    values.append(float(token))
+                    float(first_col)
+                    df = pd.read_csv(path, header=None)
                 except Exception:
                     pass
-
-    if values:
-        return pd.DataFrame({"frequency": values})
-
-    raise ValueError(
-        "Could not read pitch file. Upload CSV/TXT with a frequency column or one frequency value per line."
-    )
-
-
-def load_pitch_file(file_path):
-    df = _read_pitch_file_raw(file_path)
-
-    if df is None or df.empty:
-        raise ValueError("Uploaded pitch file is empty.")
+        except Exception:
+            df = pd.read_csv(path, header=None)
 
     df.columns = [str(c).strip().lower() for c in df.columns]
 
     time_col = None
     freq_col = None
 
-    time_candidates = [
-        "time",
-        "timestamp",
-        "seconds",
-        "second",
-        "sec",
-        "t",
-        "time_seconds",
-        "start_time",
-    ]
-
-    freq_candidates = [
-        "frequency",
-        "freq",
-        "pitch",
-        "hz",
-        "f0",
-        "detected_freq",
-        "detected_frequency",
-    ]
-
-    for col in time_candidates:
-        if col in df.columns:
-            time_col = col
+    for candidate in ["time", "timestamp", "seconds", "sec", "t"]:
+        if candidate in df.columns:
+            time_col = candidate
             break
 
-    for col in freq_candidates:
-        if col in df.columns:
-            freq_col = col
+    for candidate in ["frequency", "freq", "pitch", "hz", "f0"]:
+        if candidate in df.columns:
+            freq_col = candidate
             break
 
     if freq_col is None:
-        numeric_candidates = []
-
+        # Use the first numeric-looking column.
         for col in df.columns:
             numeric = pd.to_numeric(df[col], errors="coerce")
-            valid_count = numeric.notna().sum()
+            if numeric.notna().sum() > 0:
+                freq_col = col
+                break
 
-            if valid_count == 0:
-                continue
-
-            median_value = numeric.dropna().median()
-
-            numeric_candidates.append({
-                "column": col,
-                "valid_count": valid_count,
-                "median": median_value,
-            })
-
-        if not numeric_candidates:
-            raise ValueError("No numeric pitch/frequency values found in the uploaded file.")
-
-        singing_range = [
-            item for item in numeric_candidates
-            if 50 <= item["median"] <= 1500
-        ]
-
-        if singing_range:
-            freq_col = sorted(singing_range, key=lambda x: x["valid_count"], reverse=True)[0]["column"]
-        else:
-            freq_col = sorted(numeric_candidates, key=lambda x: x["valid_count"], reverse=True)[0]["column"]
+    if freq_col is None:
+        raise ValueError("Could not find a frequency/pitch column in the uploaded file.")
 
     result = pd.DataFrame()
     result["frequency"] = pd.to_numeric(df[freq_col], errors="coerce")
-
-    if time_col is not None:
-        result["time"] = pd.to_numeric(df[time_col], errors="coerce")
-    else:
-        result["time"] = np.arange(len(result)) * 0.05
-
     result = result.dropna(subset=["frequency"])
     result = result[result["frequency"] > 0].copy()
 
-    if result.empty:
-        raise ValueError("No valid positive frequency values found in the uploaded file.")
+    if time_col is not None:
+        result["time"] = pd.to_numeric(df.loc[result.index, time_col], errors="coerce")
+    else:
+        result["time"] = np.arange(len(result)) * 0.05
 
-    result["time"] = result["time"].ffill().fillna(0)
+    result["time"] = result["time"].fillna(method="ffill").fillna(0)
 
     return result.reset_index(drop=True)
 
@@ -407,6 +323,7 @@ def analyze_pitch_file(file_path):
     within_20 = round(float(analysis_df["within_20"].mean() * 100), 1)
     within_30 = round(float(analysis_df["within_30"].mean() * 100), 1)
 
+    # Score blends strict and practical accuracy with average error.
     pitch_accuracy_score = round(
         max(0, min(100, (within_30 * 0.65) + (within_20 * 0.25) + max(0, 100 - avg_error) * 0.10)),
         1
@@ -416,7 +333,6 @@ def analyze_pitch_file(file_path):
     flat_percent = round(float(analysis_df["is_flat"].mean() * 100), 1)
 
     midi_values = analysis_df["frequency"].apply(frequency_to_midi).dropna()
-
     if not midi_values.empty:
         low_note = midi_to_note_name(midi_values.min())
         high_note = midi_to_note_name(midi_values.max())
