@@ -1,26 +1,21 @@
 # analyzer.py
 """
-Analyzer for Singing Analytics Coach.
+Robust pitch analyzer for Singing Analytics Coach.
 
-This file supports the exact previous UI, which calls:
+This version fixes:
+ValueError: Could not find a frequency/pitch column in the uploaded file.
 
-    analyze_pitch_file(file_path)
-
-Expected uploaded file:
-- .txt or .csv
-- should contain pitch/frequency data
-
-Supported columns if CSV:
-- time, frequency
-- time, pitch
-- timestamp, frequency
-- seconds, frequency
-- note/frequency optional
-
-If the file is a simple TXT with one value per line, each line is treated as a frequency.
+It accepts:
+- CSV
+- TXT
+- comma, tab, semicolon, or space separated files
+- one pitch value per line
+- two columns such as time + frequency
+- columns named frequency, freq, pitch, pitch_hz, Pitch (Hz), f0, hz, etc.
 """
 
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -29,9 +24,50 @@ import pandas as pd
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
+PITCH_COLUMN_CANDIDATES = [
+    "frequency",
+    "freq",
+    "pitch",
+    "pitch_hz",
+    "pitchhz",
+    "pitch hz",
+    "pitch (hz)",
+    "f0",
+    "f0_hz",
+    "f0 hz",
+    "hz",
+    "detected_frequency",
+    "detected frequency",
+    "mean_frequency",
+    "mean frequency",
+    "fundamental_frequency",
+    "fundamental frequency",
+    "voice_frequency",
+    "voice frequency",
+]
+
+TIME_COLUMN_CANDIDATES = [
+    "time",
+    "timestamp",
+    "seconds",
+    "second",
+    "sec",
+    "time_s",
+    "time s",
+    "time (s)",
+    "t",
+]
+
+
+def clean_column_name(name):
+    name = str(name).strip().lower()
+    name = name.replace("\ufeff", "")
+    name = re.sub(r"\s+", " ", name)
+    return name
+
 
 def frequency_to_midi(freq):
-    if freq is None or freq <= 0 or pd.isna(freq):
+    if freq is None or pd.isna(freq) or float(freq) <= 0:
         return None
     return 69 + 12 * math.log2(float(freq) / 440.0)
 
@@ -62,64 +98,165 @@ def frequency_to_note_and_error(freq):
     return note_name, target_freq, cents_error
 
 
-def load_pitch_file(file_path):
+def read_file_flexibly(file_path):
     path = Path(file_path)
-    suffix = path.suffix.lower()
 
-    if suffix == ".csv":
-        df = pd.read_csv(path)
-    else:
-        # Try CSV first even for txt, then fallback to simple one-column text.
+    attempts = [
+        {"sep": None, "engine": "python"},
+        {"sep": ",", "engine": "python"},
+        {"sep": "\t", "engine": "python"},
+        {"sep": ";", "engine": "python"},
+        {"sep": r"\s+", "engine": "python"},
+        {"sep": None, "engine": "python", "header": None},
+        {"sep": ",", "engine": "python", "header": None},
+        {"sep": "\t", "engine": "python", "header": None},
+        {"sep": ";", "engine": "python", "header": None},
+        {"sep": r"\s+", "engine": "python", "header": None},
+    ]
+
+    best_df = None
+    best_score = -1
+
+    for kwargs in attempts:
         try:
-            df = pd.read_csv(path)
-            if df.shape[1] == 1:
-                first_col = df.columns[0]
-                # If the header is actually data, reload without header.
-                try:
-                    float(first_col)
-                    df = pd.read_csv(path, header=None)
-                except Exception:
-                    pass
+            df = pd.read_csv(path, **kwargs)
+
+            if df is None or df.empty:
+                continue
+
+            numeric_score = 0
+
+            for col in df.columns:
+                numeric_score += pd.to_numeric(df[col], errors="coerce").notna().sum()
+
+            if numeric_score > best_score:
+                best_score = numeric_score
+                best_df = df
         except Exception:
-            df = pd.read_csv(path, header=None)
+            continue
 
-    df.columns = [str(c).strip().lower() for c in df.columns]
+    if best_df is None or best_df.empty:
+        raise ValueError("Could not read this file. Please upload a CSV or TXT file with pitch frequency values.")
 
-    time_col = None
-    freq_col = None
+    return best_df
 
-    for candidate in ["time", "timestamp", "seconds", "sec", "t"]:
-        if candidate in df.columns:
-            time_col = candidate
-            break
 
-    for candidate in ["frequency", "freq", "pitch", "hz", "f0"]:
-        if candidate in df.columns:
-            freq_col = candidate
-            break
+def choose_pitch_column(df):
+    original_columns = list(df.columns)
+    cleaned_columns = {col: clean_column_name(col) for col in original_columns}
 
-    if freq_col is None:
-        # Use the first numeric-looking column.
-        for col in df.columns:
-            numeric = pd.to_numeric(df[col], errors="coerce")
-            if numeric.notna().sum() > 0:
-                freq_col = col
-                break
+    for original, cleaned in cleaned_columns.items():
+        if cleaned in PITCH_COLUMN_CANDIDATES:
+            return original
 
-    if freq_col is None:
-        raise ValueError("Could not find a frequency/pitch column in the uploaded file.")
+    for original, cleaned in cleaned_columns.items():
+        if any(word in cleaned for word in ["frequency", "pitch", "f0", "hz"]):
+            return original
+
+    numeric_candidates = []
+
+    for col in original_columns:
+        values = pd.to_numeric(df[col], errors="coerce").dropna()
+
+        if values.empty:
+            continue
+
+        in_pitch_range = values[(values >= 50) & (values <= 2000)]
+
+        numeric_candidates.append({
+            "column": col,
+            "total_numeric": len(values),
+            "pitch_like_count": len(in_pitch_range),
+            "pitch_like_ratio": len(in_pitch_range) / len(values) if len(values) else 0,
+        })
+
+    if not numeric_candidates:
+        return None
+
+    numeric_candidates = sorted(
+        numeric_candidates,
+        key=lambda item: (
+            item["pitch_like_count"],
+            item["pitch_like_ratio"],
+            item["total_numeric"],
+        ),
+        reverse=True,
+    )
+
+    best = numeric_candidates[0]
+
+    if best["pitch_like_count"] > 0:
+        return best["column"]
+
+    return None
+
+
+def choose_time_column(df, pitch_col):
+    original_columns = list(df.columns)
+    cleaned_columns = {col: clean_column_name(col) for col in original_columns}
+
+    for original, cleaned in cleaned_columns.items():
+        if original == pitch_col:
+            continue
+        if cleaned in TIME_COLUMN_CANDIDATES:
+            return original
+
+    for original, cleaned in cleaned_columns.items():
+        if original == pitch_col:
+            continue
+        if "time" in cleaned or "sec" in cleaned:
+            return original
+
+    if len(original_columns) >= 2:
+        possible_time_col = original_columns[0]
+        if possible_time_col != pitch_col:
+            values = pd.to_numeric(df[possible_time_col], errors="coerce").dropna()
+            if not values.empty:
+                return possible_time_col
+
+    return None
+
+
+def load_pitch_file(file_path):
+    df = read_file_flexibly(file_path)
+
+    df = df.dropna(how="all")
+    df = df.dropna(axis=1, how="all")
+
+    if df.empty:
+        raise ValueError("The uploaded file is empty.")
+
+    pitch_col = choose_pitch_column(df)
+
+    if pitch_col is None:
+        available_columns = ", ".join([str(c) for c in df.columns])
+        raise ValueError(
+            "Could not find a frequency/pitch column. "
+            "Use a column named frequency, pitch, pitch_hz, f0, or hz. "
+            f"Detected columns: {available_columns}"
+        )
+
+    time_col = choose_time_column(df, pitch_col)
 
     result = pd.DataFrame()
-    result["frequency"] = pd.to_numeric(df[freq_col], errors="coerce")
-    result = result.dropna(subset=["frequency"])
-    result = result[result["frequency"] > 0].copy()
+    result["frequency"] = pd.to_numeric(df[pitch_col], errors="coerce")
 
     if time_col is not None:
-        result["time"] = pd.to_numeric(df.loc[result.index, time_col], errors="coerce")
+        result["time"] = pd.to_numeric(df[time_col], errors="coerce")
     else:
         result["time"] = np.arange(len(result)) * 0.05
 
-    result["time"] = result["time"].fillna(method="ffill").fillna(0)
+    result = result.dropna(subset=["frequency"])
+    result = result[result["frequency"] > 0].copy()
+    result = result[(result["frequency"] >= 50) & (result["frequency"] <= 2000)].copy()
+
+    if result.empty:
+        raise ValueError(
+            "The file was readable, but no usable pitch values were found. "
+            "Pitch/frequency values should usually be between 50 and 2000 Hz."
+        )
+
+    result["time"] = result["time"].ffill().fillna(0)
 
     return result.reset_index(drop=True)
 
@@ -205,19 +342,21 @@ def build_pitch_events(df):
     events["severity"] = np.where(
         events["abs_error_cents"] >= 60,
         "High",
-        np.where(events["abs_error_cents"] >= 40, "Medium", "Low")
+        np.where(events["abs_error_cents"] >= 40, "Medium", "Low"),
     )
 
-    events = events[[
-        "time",
-        "note",
-        "frequency",
-        "target_frequency",
-        "cents_error",
-        "abs_error_cents",
-        "event_type",
-        "severity"
-    ]].copy()
+    events = events[
+        [
+            "time",
+            "note",
+            "frequency",
+            "target_frequency",
+            "cents_error",
+            "abs_error_cents",
+            "event_type",
+            "severity",
+        ]
+    ].copy()
 
     events = events.sort_values("abs_error_cents", ascending=False).head(100)
 
@@ -323,16 +462,16 @@ def analyze_pitch_file(file_path):
     within_20 = round(float(analysis_df["within_20"].mean() * 100), 1)
     within_30 = round(float(analysis_df["within_30"].mean() * 100), 1)
 
-    # Score blends strict and practical accuracy with average error.
     pitch_accuracy_score = round(
         max(0, min(100, (within_30 * 0.65) + (within_20 * 0.25) + max(0, 100 - avg_error) * 0.10)),
-        1
+        1,
     )
 
     sharp_percent = round(float(analysis_df["is_sharp"].mean() * 100), 1)
     flat_percent = round(float(analysis_df["is_flat"].mean() * 100), 1)
 
     midi_values = analysis_df["frequency"].apply(frequency_to_midi).dropna()
+
     if not midi_values.empty:
         low_note = midi_to_note_name(midi_values.min())
         high_note = midi_to_note_name(midi_values.max())
