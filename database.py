@@ -207,42 +207,72 @@ def get_or_create_song(song_name, artist_name=None, artist=None):
     client = get_client()
 
     song_name = _clean_text(song_name) or "Untitled Song"
-    artist_name = _normalize_artist(artist_name=artist_name, artist=artist)
+    artist_name = _normalize_artist(
+        artist_name=artist_name,
+        artist=artist
+    )
 
-    query = client.table("songs").select("*").eq("song_name", song_name)
-
-    if artist_name:
-        query = query.eq("artist_name", artist_name)
-    else:
-        query = query.is_("artist_name", "null")
-
-    existing = safe_data(
-        query.limit(1),
+    # Find all records with the same song name first.
+    existing_songs = safe_data(
+        client
+        .table("songs")
+        .select("*")
+        .eq("song_name", song_name),
         fallback=[],
         retries=3,
         delay_seconds=1,
         operation_name="Find existing song",
     )
 
-    if existing:
-        return existing[0]
+    # Match artist safely, treating NULL and empty text as the same.
+    for existing_song in existing_songs:
+        existing_artist = _clean_text(
+            existing_song.get("artist_name")
+        )
+
+        if existing_artist == artist_name:
+            return existing_song
 
     payload = clean_payload({
         "song_name": song_name,
         "artist_name": artist_name,
     })
 
-    created = safe_execute(
-        client.table("songs").insert(payload),
-        retries=3,
-        delay_seconds=1,
-        operation_name="Create song",
-    ).data
+    try:
+        created = safe_execute(
+            client.table("songs").insert(payload),
+            retries=3,
+            delay_seconds=1,
+            operation_name="Create song",
+        ).data
 
-    if not created:
-        raise RuntimeError("Song could not be created in Supabase.")
+        if created:
+            return created[0]
 
-    return created[0]
+    except Exception:
+        # A duplicate could have been created between lookup and insert.
+        retry_songs = safe_data(
+            client
+            .table("songs")
+            .select("*")
+            .eq("song_name", song_name),
+            fallback=[],
+            retries=3,
+            delay_seconds=1,
+            operation_name="Recheck existing song",
+        )
+
+        for existing_song in retry_songs:
+            existing_artist = _clean_text(
+                existing_song.get("artist_name")
+            )
+
+            if existing_artist == artist_name:
+                return existing_song
+
+        raise
+
+    raise RuntimeError("Song could not be created in Supabase.")
 
 
 def save_analysis(song_name=None, artist_name=None, take_number=None, practice_date=None, report=None, artist=None, **kwargs):
