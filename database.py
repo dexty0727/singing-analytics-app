@@ -1,18 +1,23 @@
 # database.py
 """
-Clean Supabase database layer for Singing Analytics Coach.
+JSON-safe Supabase database layer for Singing Analytics Coach.
 
-This version supports:
+Fixes:
+- TypeError during save_analysis()
+- NumPy/Pandas values not JSON serializable
+- NaN / inf values being rejected by Supabase
+- temporary Supabase httpx connection failures
+
+Supports:
 - Local .env
 - Streamlit Cloud secrets
-- Retry-safe Supabase read/write calls
-- Safe save of main take
-- Optional note_stats / pitch_events save without crashing the whole app
+- songs, takes, note_stats, pitch_events
 """
 
 import os
 import time
-from datetime import date
+import math
+from datetime import date, datetime
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -23,10 +28,6 @@ load_dotenv()
 
 
 def get_secret_value(key):
-    """
-    Reads secret from Streamlit Cloud first, then local .env.
-    """
-
     try:
         if key in st.secrets:
             return st.secrets[key]
@@ -42,10 +43,6 @@ SUPABASE_KEY = get_secret_value("SUPABASE_KEY")
 
 @st.cache_resource
 def get_client():
-    """
-    Create one cached Supabase client.
-    """
-
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise RuntimeError(
             "Supabase is not configured. Add SUPABASE_URL and SUPABASE_KEY to Streamlit secrets or local .env."
@@ -54,17 +51,96 @@ def get_client():
     return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
+# ---------------------------------------------------------
+# Safe conversion helpers
+# ---------------------------------------------------------
+
+def to_native(value):
+    """
+    Convert NumPy/Pandas/Python values into JSON-safe native values.
+    Supabase/PostgREST can reject np.float64, np.int64, NaN, inf, etc.
+    """
+
+    if value is None:
+        return None
+
+    # Pandas NA / NaN
+    try:
+        if hasattr(value, "isna"):
+            pass
+    except Exception:
+        pass
+
+    try:
+        import pandas as pd
+        if pd.isna(value):
+            return None
+    except Exception:
+        pass
+
+    # NumPy scalar conversion
+    try:
+        import numpy as np
+
+        if isinstance(value, np.integer):
+            return int(value)
+
+        if isinstance(value, np.floating):
+            value = float(value)
+
+        if isinstance(value, np.bool_):
+            return bool(value)
+
+        if isinstance(value, np.ndarray):
+            return [to_native(v) for v in value.tolist()]
+    except Exception:
+        pass
+
+    # Python floats: remove NaN / inf
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return float(value)
+
+    if isinstance(value, int):
+        return int(value)
+
+    if isinstance(value, bool):
+        return bool(value)
+
+    if isinstance(value, (date, datetime)):
+        return str(value)
+
+    if isinstance(value, dict):
+        return {str(k): to_native(v) for k, v in value.items()}
+
+    if isinstance(value, (list, tuple, set)):
+        return [to_native(v) for v in value]
+
+    return value
+
+
+def clean_payload(payload):
+    """
+    Converts all values in a dict to JSON-safe values.
+    """
+
+    return {key: to_native(value) for key, value in payload.items()}
+
+
+def clean_payload_list(payload_list):
+    """
+    Converts a list of dicts to JSON-safe values.
+    """
+
+    return [clean_payload(item) for item in payload_list if isinstance(item, dict)]
+
+
+# ---------------------------------------------------------
+# Supabase execution helpers
+# ---------------------------------------------------------
+
 def safe_execute(query_builder, fallback=None, retries=3, delay_seconds=1, operation_name="Supabase operation"):
-    """
-    Execute a Supabase query/mutation with retries.
-
-    For reads:
-        use fallback=[]
-
-    For important writes:
-        keep fallback=None, so a clear error is raised if all retries fail.
-    """
-
     last_error = None
 
     for attempt in range(retries + 1):
@@ -82,16 +158,11 @@ def safe_execute(query_builder, fallback=None, retries=3, delay_seconds=1, opera
 
     raise RuntimeError(
         f"{operation_name} failed after multiple retries. "
-        "This is usually a temporary Supabase connection issue. "
         "Please try again in a few seconds."
     ) from last_error
 
 
 def safe_data(query_builder, fallback=None, retries=3, delay_seconds=1, operation_name="Supabase read"):
-    """
-    Returns response.data safely.
-    """
-
     if fallback is None:
         fallback = []
 
@@ -122,22 +193,17 @@ def _clean_text(value):
 
 
 def _normalize_artist(artist_name=None, artist=None):
-    """
-    Accepts both artist_name and artist for compatibility with older app.py versions.
-    """
-
     if artist_name is None and artist is not None:
         artist_name = artist
 
     return _clean_text(artist_name)
 
 
-def get_or_create_song(song_name, artist_name=None, artist=None):
-    """
-    Find existing song or create it.
-    Compatible with both artist_name and artist.
-    """
+# ---------------------------------------------------------
+# Core functions used by app.py
+# ---------------------------------------------------------
 
+def get_or_create_song(song_name, artist_name=None, artist=None):
     client = get_client()
 
     song_name = _clean_text(song_name) or "Untitled Song"
@@ -161,10 +227,10 @@ def get_or_create_song(song_name, artist_name=None, artist=None):
     if existing:
         return existing[0]
 
-    payload = {
+    payload = clean_payload({
         "song_name": song_name,
         "artist_name": artist_name,
-    }
+    })
 
     created = safe_execute(
         client.table("songs").insert(payload),
@@ -179,14 +245,11 @@ def get_or_create_song(song_name, artist_name=None, artist=None):
     return created[0]
 
 
-def save_analysis(song_name, artist_name=None, take_number=None, practice_date=None, report=None, artist=None):
+def save_analysis(song_name=None, artist_name=None, take_number=None, practice_date=None, report=None, artist=None, **kwargs):
     """
-    Save a complete analysis.
+    Save analysis safely.
 
-    Compatible with app.py calls like:
-        save_analysis(song_name=song_name, artist_name=artist_name, ...)
-    and older calls like:
-        save_analysis(song_name=song_name, artist=artist_name, ...)
+    The **kwargs makes this function tolerant if app.py passes extra fields.
     """
 
     client = get_client()
@@ -194,12 +257,17 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
     if report is None:
         report = {}
 
+    # Tolerate alternate names from app.py
+    if song_name is None:
+        song_name = kwargs.get("song")
+
     artist_name = _normalize_artist(artist_name=artist_name, artist=artist)
+
     song = get_or_create_song(song_name=song_name, artist_name=artist_name)
 
     summary = report.get("summary", {}) or {}
 
-    take_payload = {
+    take_payload = clean_payload({
         "song_id": song.get("id"),
         "take_number": take_number,
         "practice_date": str(practice_date) if practice_date else str(date.today()),
@@ -216,8 +284,8 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
         "flat_percent": summary.get("flat_percent"),
         "vocal_range_low": summary.get("vocal_range_low"),
         "vocal_range_high": summary.get("vocal_range_high"),
-        "coach_tips": report.get("coach_tips", []),
-    }
+        "coach_tips": to_native(report.get("coach_tips", [])),
+    })
 
     created_take = safe_execute(
         client.table("takes").insert(take_payload),
@@ -232,14 +300,14 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
     saved_take = created_take[0]
     take_id = saved_take.get("id")
 
-    # Optional layer 1: note stats
+    # Optional: note stats
     note_stats = report.get("note_stats", []) or []
 
     if note_stats and take_id:
         note_payload = []
 
         for item in note_stats:
-            note_payload.append({
+            note_payload.append(clean_payload({
                 "take_id": take_id,
                 "note": item.get("note"),
                 "count": item.get("count"),
@@ -249,7 +317,9 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
                 "flat_percent": item.get("flat_percent"),
                 "within_20_percent": item.get("within_20_percent"),
                 "within_30_percent": item.get("within_30_percent"),
-            })
+            }))
+
+        note_payload = clean_payload_list(note_payload)
 
         try:
             safe_execute(
@@ -261,14 +331,14 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
         except Exception as exc:
             print(f"Skipping note_stats save due to error: {exc}")
 
-    # Optional layer 2: pitch events
+    # Optional: pitch events
     pitch_events = report.get("pitch_events", []) or []
 
     if pitch_events and take_id:
         event_payload = []
 
         for item in pitch_events:
-            event_payload.append({
+            event_payload.append(clean_payload({
                 "take_id": take_id,
                 "time": item.get("time"),
                 "note": item.get("note"),
@@ -278,7 +348,9 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
                 "abs_error_cents": item.get("abs_error_cents"),
                 "event_type": item.get("event_type"),
                 "severity": item.get("severity"),
-            })
+            }))
+
+        event_payload = clean_payload_list(event_payload)
 
         try:
             safe_execute(
@@ -294,10 +366,6 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
 
 
 def get_all_takes():
-    """
-    Fetch all saved takes with song details.
-    """
-
     client = get_client()
 
     query = (
@@ -318,10 +386,6 @@ def get_all_takes():
 
 
 def get_all_note_stats():
-    """
-    Fetch note stats with take/song context.
-    """
-
     client = get_client()
 
     query = (
@@ -340,10 +404,6 @@ def get_all_note_stats():
 
 
 def get_all_songs():
-    """
-    Fetch all songs.
-    """
-
     client = get_client()
 
     query = (
@@ -363,10 +423,6 @@ def get_all_songs():
 
 
 def compare_latest_to_previous(song_name, artist_name=None, artist=None):
-    """
-    Compare latest take against the previous take for the same song.
-    """
-
     client = get_client()
 
     song_name = _clean_text(song_name)
@@ -441,10 +497,6 @@ def compare_latest_to_previous(song_name, artist_name=None, artist=None):
 
 
 def delete_song(song_id):
-    """
-    Delete song. Related takes/note_stats/pitch_events should cascade if FK cascade is set.
-    """
-
     client = get_client()
 
     if not song_id:
