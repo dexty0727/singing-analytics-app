@@ -1,3 +1,34 @@
+# Add this near the top of database.py, after imports and get_client()
+
+import time
+
+
+def safe_execute_query(query_builder, fallback=None, retries=2, delay_seconds=1):
+    """
+    Executes a Supabase query safely.
+
+    On Streamlit Cloud refresh, Supabase/httpx can sometimes throw temporary
+    connection errors. Without this wrapper, the whole app crashes.
+    """
+
+    if fallback is None:
+        fallback = []
+
+    last_error = None
+
+    for attempt in range(retries + 1):
+        try:
+            response = query_builder.execute()
+            return response.data or fallback
+        except Exception as exc:
+            last_error = exc
+
+            if attempt < retries:
+                time.sleep(delay_seconds)
+
+    print(f"Supabase read failed after retries: {last_error}")
+    return fallback
+
 # database.py
 """
 Database layer for Singing Analytics Coach.
@@ -176,53 +207,62 @@ def save_analysis(song_name, artist, practice_date, take_number, file_name, repo
     return saved_take
 
 
+# Replace these read functions in database.py with the versions below.
+
+
 def get_all_takes():
+    """
+    Safely fetch all takes with related song details.
+    If Supabase temporarily fails during refresh, return [] instead of crashing.
+    """
+
     client = get_client()
 
-    response = (
+    query = (
         client
         .table("takes")
         .select("*, songs(*)")
         .order("practice_date", desc=False)
         .order("take_number", desc=False)
-        .execute()
     )
 
-    return response.data or []
+    return safe_execute_query(query, fallback=[])
 
 
 def get_all_note_stats():
     """
-    Gets all saved note stats with take and song context.
-    Do not order by note_stats.created_at because some existing databases were created without that column.
+    Safely fetch note-level stats with take and song context.
+    If Supabase temporarily fails during refresh, return [] instead of crashing.
     """
+
     client = get_client()
 
-    try:
-        response = (
-            client
-            .table("note_stats")
-            .select("*, takes(*, songs(*))")
-            .execute()
-        )
-        return response.data or []
-    except Exception as exc:
-        print(f"WARNING: get_all_note_stats skipped: {exc}")
-        return []
+    query = (
+        client
+        .table("note_stats")
+        .select("*, takes(*, songs(*))")
+    )
+
+    return safe_execute_query(query, fallback=[])
 
 
 def get_all_songs():
+    """
+    Safely fetch songs.
+    If Supabase temporarily fails during refresh, return [] instead of crashing.
+    """
+
     client = get_client()
 
-    response = (
+    query = (
         client
         .table("songs")
         .select("*")
-        .order("created_at", desc=True)
-        .execute()
+        .order("created_at", desc=False)
     )
 
-    return response.data or []
+    return safe_execute_query(query, fallback=[])
+
 
 
 def compare_latest_to_previous(song_name, artist=None):
