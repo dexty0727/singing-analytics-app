@@ -1,3 +1,25 @@
+
+
+# database.py
+"""
+Database layer for Singing Analytics Coach.
+
+Cloud-safe fixes included:
+- Reads Supabase credentials from Streamlit secrets first, then .env locally.
+- Saves the main take even if note_stats or pitch_events insert fails.
+- get_all_note_stats() does not order by note_stats.created_at.
+
+Why this matters:
+If Supabase note_stats schema does not exactly match database.py, the app should not crash.
+The main song/take analysis will still save.
+"""
+
+import os
+
+import streamlit as st
+from dotenv import load_dotenv
+from supabase import create_client
+
 # Add this near the top of database.py, after imports and get_client()
 
 import time
@@ -28,26 +50,6 @@ def safe_execute_query(query_builder, fallback=None, retries=2, delay_seconds=1)
 
     print(f"Supabase read failed after retries: {last_error}")
     return fallback
-
-# database.py
-"""
-Database layer for Singing Analytics Coach.
-
-Cloud-safe fixes included:
-- Reads Supabase credentials from Streamlit secrets first, then .env locally.
-- Saves the main take even if note_stats or pitch_events insert fails.
-- get_all_note_stats() does not order by note_stats.created_at.
-
-Why this matters:
-If Supabase note_stats schema does not exactly match database.py, the app should not crash.
-The main song/take analysis will still save.
-"""
-
-import os
-
-import streamlit as st
-from dotenv import load_dotenv
-from supabase import create_client
 
 
 load_dotenv()
