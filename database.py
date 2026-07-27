@@ -20,36 +20,70 @@ import streamlit as st
 from dotenv import load_dotenv
 from supabase import create_client
 
-# Add this near the top of database.py, after imports and get_client()
+# Add this near the top of database.py, after imports
 
 import time
 
 
-def safe_execute_query(query_builder, fallback=None, retries=2, delay_seconds=1):
+def safe_execute(query_builder, fallback=None, retries=3, delay_seconds=1, operation_name="Supabase operation"):
     """
-    Executes a Supabase query safely.
+    Safely executes a Supabase query/mutation with retries.
 
-    On Streamlit Cloud refresh, Supabase/httpx can sometimes throw temporary
-    connection errors. Without this wrapper, the whole app crashes.
+    Why:
+    Streamlit Cloud can occasionally hit httpx.ConnectError while talking to Supabase.
+    This prevents one temporary network hiccup from crashing the app immediately.
+
+    For read operations:
+    - pass fallback=[]
+
+    For write operations:
+    - keep fallback=None so we can show a proper error if saving truly fails
     """
-
-    if fallback is None:
-        fallback = []
 
     last_error = None
 
     for attempt in range(retries + 1):
         try:
             response = query_builder.execute()
-            return response.data or fallback
+            return response
         except Exception as exc:
             last_error = exc
 
             if attempt < retries:
                 time.sleep(delay_seconds)
 
-    print(f"Supabase read failed after retries: {last_error}")
-    return fallback
+    if fallback is not None:
+        print(f"{operation_name} failed after retries: {last_error}")
+        return fallback
+
+    raise RuntimeError(
+        f"{operation_name} failed after multiple retries. "
+        "This is usually a temporary Supabase connection issue. "
+        "Please click Analyze Performance again in a few seconds."
+    ) from last_error
+
+
+def safe_data(query_builder, fallback=None, retries=3, delay_seconds=1, operation_name="Supabase read"):
+    """
+    Returns response.data safely.
+    """
+
+    if fallback is None:
+        fallback = []
+
+    result = safe_execute(
+        query_builder,
+        fallback=fallback,
+        retries=retries,
+        delay_seconds=delay_seconds,
+        operation_name=operation_name
+    )
+
+    if isinstance(result, list):
+        return result
+
+    return result.data or fallback
+
 
 
 load_dotenv()
@@ -91,77 +125,116 @@ def _safe_number(value):
         return None
 
 
-def get_or_create_song(song_name, artist=None):
+# Replace these functions in database.py with the versions below.
+# Keep your other functions as they are unless they also call .execute() directly.
+
+
+def get_or_create_song(song_name, artist_name=None):
+    """
+    Find existing song or create it.
+    Uses retry-safe Supabase calls to avoid httpx.ConnectError crashes.
+    """
+
     client = get_client()
 
     song_name = (song_name or "").strip()
-    artist = _normalize_artist(artist)
+    artist_name = (artist_name or "").strip() or None
 
     if not song_name:
-        raise ValueError("Song name is required.")
+        song_name = "Untitled Song"
 
     query = client.table("songs").select("*").eq("song_name", song_name)
 
-    if artist:
-        query = query.eq("artist", artist)
+    if artist_name:
+        query = query.eq("artist_name", artist_name)
     else:
-        query = query.is_("artist", "null")
+        query = query.is_("artist_name", "null")
 
-    existing = query.limit(1).execute().data
+    existing = safe_data(
+        query.limit(1),
+        fallback=[],
+        retries=3,
+        delay_seconds=1,
+        operation_name="Find existing song"
+    )
 
     if existing:
         return existing[0]
 
     payload = {
         "song_name": song_name,
-        "artist": artist,
+        "artist_name": artist_name,
     }
 
-    response = client.table("songs").insert(payload).execute()
-    return response.data[0]
+    created = safe_execute(
+        client.table("songs").insert(payload),
+        retries=3,
+        delay_seconds=1,
+        operation_name="Create song"
+    ).data
+
+    if not created:
+        raise RuntimeError("Song could not be created in Supabase.")
+
+    return created[0]
 
 
-def save_analysis(song_name, artist, practice_date, take_number, file_name, report):
+def save_analysis(song_name, artist_name=None, take_number=None, practice_date=None, report=None, artist=None):
+    """
+    Save analysis safely.
+
+    Compatible with app.py calls that pass either:
+    - artist_name
+    - artist
+    """
+
     client = get_client()
 
-    song = get_or_create_song(song_name, artist)
+    if report is None:
+        report = {}
 
-    summary = report.get("summary", {}) or {}
-    note_stats = report.get("note_stats", []) or []
-    pitch_events = report.get("pitch_events", []) or []
-    coach_tips = report.get("coach_tips", []) or []
+    if artist_name is None and artist is not None:
+        artist_name = artist
 
-    payload = {
+    song = get_or_create_song(song_name, artist_name)
+    summary = report.get("summary", {})
+
+    take_payload = {
         "song_id": song["id"],
-        "practice_date": str(practice_date),
-        "take_number": int(take_number),
-        "file_name": file_name,
-
-        "pitch_accuracy_score": summary.get("pitch_accuracy_score"),
-        "avg_error_cents": summary.get("avg_error_cents"),
-        "median_error_cents": summary.get("median_error_cents"),
-        "percent_within_20_cents": summary.get("percent_within_20_cents"),
-        "percent_within_30_cents": summary.get("percent_within_30_cents"),
-
+        "take_number": take_number,
+        "practice_date": str(practice_date) if practice_date else None,
+        "score": summary.get("pitch_accuracy_score"),
+        "avg_error": summary.get("avg_error_cents"),
+        "median_error": summary.get("median_error_cents"),
+        "within_20": summary.get("percent_within_20_cents"),
+        "within_30": summary.get("percent_within_30_cents"),
         "wobble_score": summary.get("wobble_score"),
         "stable_percent": summary.get("stable_percent"),
         "moderate_wobble_percent": summary.get("moderate_wobble_percent"),
         "heavy_wobble_percent": summary.get("heavy_wobble_percent"),
-
         "sharp_percent": summary.get("sharp_percent"),
         "flat_percent": summary.get("flat_percent"),
         "vocal_range_low": summary.get("vocal_range_low"),
         "vocal_range_high": summary.get("vocal_range_high"),
-
-        "coach_tips": coach_tips,
+        "coach_tips": report.get("coach_tips", []),
     }
 
-    take_response = client.table("takes").insert(payload).execute()
-    saved_take = take_response.data[0]
+    created_take = safe_execute(
+        client.table("takes").insert(take_payload),
+        retries=3,
+        delay_seconds=1,
+        operation_name="Save take"
+    ).data
+
+    if not created_take:
+        raise RuntimeError("Take could not be saved in Supabase.")
+
+    saved_take = created_take[0]
     take_id = saved_take["id"]
 
-    # Save note-level stats if the table schema supports it.
-    # If Supabase rejects these rows, keep the main take saved and continue.
+    # Save note stats. If this optional layer fails, don't crash the whole upload.
+    note_stats = report.get("note_stats", []) or []
+
     if note_stats:
         note_payload = []
 
@@ -179,12 +252,18 @@ def save_analysis(song_name, artist, practice_date, take_number, file_name, repo
             })
 
         try:
-            client.table("note_stats").insert(note_payload).execute()
+            safe_execute(
+                client.table("note_stats").insert(note_payload),
+                retries=2,
+                delay_seconds=1,
+                operation_name="Save note stats"
+            )
         except Exception as exc:
-            # Do not crash the app if old Supabase schema is missing a column.
-            print(f"WARNING: note_stats insert skipped: {exc}")
+            print(f"Skipping note_stats save due to error: {exc}")
 
-    # Save pitch events if the table schema supports it.
+    # Save pitch events. If this optional layer fails, don't crash the whole upload.
+    pitch_events = report.get("pitch_events", []) or []
+
     if pitch_events:
         event_payload = []
 
@@ -202,22 +281,19 @@ def save_analysis(song_name, artist, practice_date, take_number, file_name, repo
             })
 
         try:
-            client.table("pitch_events").insert(event_payload).execute()
+            safe_execute(
+                client.table("pitch_events").insert(event_payload),
+                retries=2,
+                delay_seconds=1,
+                operation_name="Save pitch events"
+            )
         except Exception as exc:
-            print(f"WARNING: pitch_events insert skipped: {exc}")
+            print(f"Skipping pitch_events save due to error: {exc}")
 
     return saved_take
 
 
-# Replace these read functions in database.py with the versions below.
-
-
 def get_all_takes():
-    """
-    Safely fetch all takes with related song details.
-    If Supabase temporarily fails during refresh, return [] instead of crashing.
-    """
-
     client = get_client()
 
     query = (
@@ -228,15 +304,10 @@ def get_all_takes():
         .order("take_number", desc=False)
     )
 
-    return safe_execute_query(query, fallback=[])
+    return safe_data(query, fallback=[], operation_name="Fetch takes")
 
 
 def get_all_note_stats():
-    """
-    Safely fetch note-level stats with take and song context.
-    If Supabase temporarily fails during refresh, return [] instead of crashing.
-    """
-
     client = get_client()
 
     query = (
@@ -245,15 +316,10 @@ def get_all_note_stats():
         .select("*, takes(*, songs(*))")
     )
 
-    return safe_execute_query(query, fallback=[])
+    return safe_data(query, fallback=[], operation_name="Fetch note stats")
 
 
 def get_all_songs():
-    """
-    Safely fetch songs.
-    If Supabase temporarily fails during refresh, return [] instead of crashing.
-    """
-
     client = get_client()
 
     query = (
@@ -263,7 +329,8 @@ def get_all_songs():
         .order("created_at", desc=False)
     )
 
-    return safe_execute_query(query, fallback=[])
+    return safe_data(query, fallback=[], operation_name="Fetch songs")
+
 
 
 
