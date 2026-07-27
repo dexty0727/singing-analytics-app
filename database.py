@@ -1,95 +1,32 @@
-
-
 # database.py
 """
-Database layer for Singing Analytics Coach.
+Clean Supabase database layer for Singing Analytics Coach.
 
-Cloud-safe fixes included:
-- Reads Supabase credentials from Streamlit secrets first, then .env locally.
-- Saves the main take even if note_stats or pitch_events insert fails.
-- get_all_note_stats() does not order by note_stats.created_at.
-
-Why this matters:
-If Supabase note_stats schema does not exactly match database.py, the app should not crash.
-The main song/take analysis will still save.
+This version supports:
+- Local .env
+- Streamlit Cloud secrets
+- Retry-safe Supabase read/write calls
+- Safe save of main take
+- Optional note_stats / pitch_events save without crashing the whole app
 """
 
 import os
+import time
+from datetime import date
 
 import streamlit as st
 from dotenv import load_dotenv
 from supabase import create_client
-
-# Add this near the top of database.py, after imports
-
-import time
-
-
-def safe_execute(query_builder, fallback=None, retries=3, delay_seconds=1, operation_name="Supabase operation"):
-    """
-    Safely executes a Supabase query/mutation with retries.
-
-    Why:
-    Streamlit Cloud can occasionally hit httpx.ConnectError while talking to Supabase.
-    This prevents one temporary network hiccup from crashing the app immediately.
-
-    For read operations:
-    - pass fallback=[]
-
-    For write operations:
-    - keep fallback=None so we can show a proper error if saving truly fails
-    """
-
-    last_error = None
-
-    for attempt in range(retries + 1):
-        try:
-            response = query_builder.execute()
-            return response
-        except Exception as exc:
-            last_error = exc
-
-            if attempt < retries:
-                time.sleep(delay_seconds)
-
-    if fallback is not None:
-        print(f"{operation_name} failed after retries: {last_error}")
-        return fallback
-
-    raise RuntimeError(
-        f"{operation_name} failed after multiple retries. "
-        "This is usually a temporary Supabase connection issue. "
-        "Please click Analyze Performance again in a few seconds."
-    ) from last_error
-
-
-def safe_data(query_builder, fallback=None, retries=3, delay_seconds=1, operation_name="Supabase read"):
-    """
-    Returns response.data safely.
-    """
-
-    if fallback is None:
-        fallback = []
-
-    result = safe_execute(
-        query_builder,
-        fallback=fallback,
-        retries=retries,
-        delay_seconds=delay_seconds,
-        operation_name=operation_name
-    )
-
-    if isinstance(result, list):
-        return result
-
-    return result.data or fallback
-
 
 
 load_dotenv()
 
 
 def get_secret_value(key):
+    """
+    Reads secret from Streamlit Cloud first, then local .env.
+    """
+
     try:
         if key in st.secrets:
             return st.secrets[key]
@@ -103,45 +40,108 @@ SUPABASE_URL = get_secret_value("SUPABASE_URL")
 SUPABASE_KEY = get_secret_value("SUPABASE_KEY")
 
 
+@st.cache_resource
 def get_client():
+    """
+    Create one cached Supabase client.
+    """
+
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise RuntimeError(
-            "Supabase is not configured. Add SUPABASE_URL and SUPABASE_KEY to Streamlit secrets."
+            "Supabase is not configured. Add SUPABASE_URL and SUPABASE_KEY to Streamlit secrets or local .env."
         )
+
     return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
-def _normalize_artist(artist):
-    artist = (artist or "").strip()
-    return artist if artist else None
+def safe_execute(query_builder, fallback=None, retries=3, delay_seconds=1, operation_name="Supabase operation"):
+    """
+    Execute a Supabase query/mutation with retries.
+
+    For reads:
+        use fallback=[]
+
+    For important writes:
+        keep fallback=None, so a clear error is raised if all retries fail.
+    """
+
+    last_error = None
+
+    for attempt in range(retries + 1):
+        try:
+            return query_builder.execute()
+        except Exception as exc:
+            last_error = exc
+
+            if attempt < retries:
+                time.sleep(delay_seconds)
+
+    if fallback is not None:
+        print(f"{operation_name} failed after retries: {last_error}")
+        return fallback
+
+    raise RuntimeError(
+        f"{operation_name} failed after multiple retries. "
+        "This is usually a temporary Supabase connection issue. "
+        "Please try again in a few seconds."
+    ) from last_error
 
 
-def _safe_number(value):
-    try:
-        if value is None:
-            return None
-        return float(value)
-    except Exception:
+def safe_data(query_builder, fallback=None, retries=3, delay_seconds=1, operation_name="Supabase read"):
+    """
+    Returns response.data safely.
+    """
+
+    if fallback is None:
+        fallback = []
+
+    result = safe_execute(
+        query_builder=query_builder,
+        fallback=fallback,
+        retries=retries,
+        delay_seconds=delay_seconds,
+        operation_name=operation_name,
+    )
+
+    if isinstance(result, list):
+        return result
+
+    return result.data or fallback
+
+
+def _clean_text(value):
+    if value is None:
         return None
 
+    value = str(value).strip()
 
-# Replace these functions in database.py with the versions below.
-# Keep your other functions as they are unless they also call .execute() directly.
+    if not value:
+        return None
+
+    return value
 
 
-def get_or_create_song(song_name, artist_name=None):
+def _normalize_artist(artist_name=None, artist=None):
+    """
+    Accepts both artist_name and artist for compatibility with older app.py versions.
+    """
+
+    if artist_name is None and artist is not None:
+        artist_name = artist
+
+    return _clean_text(artist_name)
+
+
+def get_or_create_song(song_name, artist_name=None, artist=None):
     """
     Find existing song or create it.
-    Uses retry-safe Supabase calls to avoid httpx.ConnectError crashes.
+    Compatible with both artist_name and artist.
     """
 
     client = get_client()
 
-    song_name = (song_name or "").strip()
-    artist_name = (artist_name or "").strip() or None
-
-    if not song_name:
-        song_name = "Untitled Song"
+    song_name = _clean_text(song_name) or "Untitled Song"
+    artist_name = _normalize_artist(artist_name=artist_name, artist=artist)
 
     query = client.table("songs").select("*").eq("song_name", song_name)
 
@@ -155,7 +155,7 @@ def get_or_create_song(song_name, artist_name=None):
         fallback=[],
         retries=3,
         delay_seconds=1,
-        operation_name="Find existing song"
+        operation_name="Find existing song",
     )
 
     if existing:
@@ -170,7 +170,7 @@ def get_or_create_song(song_name, artist_name=None):
         client.table("songs").insert(payload),
         retries=3,
         delay_seconds=1,
-        operation_name="Create song"
+        operation_name="Create song",
     ).data
 
     if not created:
@@ -181,11 +181,12 @@ def get_or_create_song(song_name, artist_name=None):
 
 def save_analysis(song_name, artist_name=None, take_number=None, practice_date=None, report=None, artist=None):
     """
-    Save analysis safely.
+    Save a complete analysis.
 
-    Compatible with app.py calls that pass either:
-    - artist_name
-    - artist
+    Compatible with app.py calls like:
+        save_analysis(song_name=song_name, artist_name=artist_name, ...)
+    and older calls like:
+        save_analysis(song_name=song_name, artist=artist_name, ...)
     """
 
     client = get_client()
@@ -193,16 +194,15 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
     if report is None:
         report = {}
 
-    if artist_name is None and artist is not None:
-        artist_name = artist
+    artist_name = _normalize_artist(artist_name=artist_name, artist=artist)
+    song = get_or_create_song(song_name=song_name, artist_name=artist_name)
 
-    song = get_or_create_song(song_name, artist_name)
-    summary = report.get("summary", {})
+    summary = report.get("summary", {}) or {}
 
     take_payload = {
-        "song_id": song["id"],
+        "song_id": song.get("id"),
         "take_number": take_number,
-        "practice_date": str(practice_date) if practice_date else None,
+        "practice_date": str(practice_date) if practice_date else str(date.today()),
         "score": summary.get("pitch_accuracy_score"),
         "avg_error": summary.get("avg_error_cents"),
         "median_error": summary.get("median_error_cents"),
@@ -223,19 +223,19 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
         client.table("takes").insert(take_payload),
         retries=3,
         delay_seconds=1,
-        operation_name="Save take"
+        operation_name="Save take",
     ).data
 
     if not created_take:
         raise RuntimeError("Take could not be saved in Supabase.")
 
     saved_take = created_take[0]
-    take_id = saved_take["id"]
+    take_id = saved_take.get("id")
 
-    # Save note stats. If this optional layer fails, don't crash the whole upload.
+    # Optional layer 1: note stats
     note_stats = report.get("note_stats", []) or []
 
-    if note_stats:
+    if note_stats and take_id:
         note_payload = []
 
         for item in note_stats:
@@ -256,15 +256,15 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
                 client.table("note_stats").insert(note_payload),
                 retries=2,
                 delay_seconds=1,
-                operation_name="Save note stats"
+                operation_name="Save note stats",
             )
         except Exception as exc:
             print(f"Skipping note_stats save due to error: {exc}")
 
-    # Save pitch events. If this optional layer fails, don't crash the whole upload.
+    # Optional layer 2: pitch events
     pitch_events = report.get("pitch_events", []) or []
 
-    if pitch_events:
+    if pitch_events and take_id:
         event_payload = []
 
         for item in pitch_events:
@@ -285,7 +285,7 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
                 client.table("pitch_events").insert(event_payload),
                 retries=2,
                 delay_seconds=1,
-                operation_name="Save pitch events"
+                operation_name="Save pitch events",
             )
         except Exception as exc:
             print(f"Skipping pitch_events save due to error: {exc}")
@@ -294,6 +294,10 @@ def save_analysis(song_name, artist_name=None, take_number=None, practice_date=N
 
 
 def get_all_takes():
+    """
+    Fetch all saved takes with song details.
+    """
+
     client = get_client()
 
     query = (
@@ -304,10 +308,20 @@ def get_all_takes():
         .order("take_number", desc=False)
     )
 
-    return safe_data(query, fallback=[], operation_name="Fetch takes")
+    return safe_data(
+        query,
+        fallback=[],
+        retries=3,
+        delay_seconds=1,
+        operation_name="Fetch takes",
+    )
 
 
 def get_all_note_stats():
+    """
+    Fetch note stats with take/song context.
+    """
+
     client = get_client()
 
     query = (
@@ -316,10 +330,20 @@ def get_all_note_stats():
         .select("*, takes(*, songs(*))")
     )
 
-    return safe_data(query, fallback=[], operation_name="Fetch note stats")
+    return safe_data(
+        query,
+        fallback=[],
+        retries=3,
+        delay_seconds=1,
+        operation_name="Fetch note stats",
+    )
 
 
 def get_all_songs():
+    """
+    Fetch all songs.
+    """
+
     client = get_client()
 
     query = (
@@ -329,81 +353,108 @@ def get_all_songs():
         .order("created_at", desc=False)
     )
 
-    return safe_data(query, fallback=[], operation_name="Fetch songs")
+    return safe_data(
+        query,
+        fallback=[],
+        retries=3,
+        delay_seconds=1,
+        operation_name="Fetch songs",
+    )
 
 
+def compare_latest_to_previous(song_name, artist_name=None, artist=None):
+    """
+    Compare latest take against the previous take for the same song.
+    """
 
-
-def compare_latest_to_previous(song_name, artist=None):
     client = get_client()
 
-    song_name = (song_name or "").strip()
-    artist = _normalize_artist(artist)
+    song_name = _clean_text(song_name)
+    artist_name = _normalize_artist(artist_name=artist_name, artist=artist)
+
+    if not song_name:
+        return None
 
     query = client.table("songs").select("*").eq("song_name", song_name)
 
-    if artist:
-        query = query.eq("artist", artist)
+    if artist_name:
+        query = query.eq("artist_name", artist_name)
     else:
-        query = query.is_("artist", "null")
+        query = query.is_("artist_name", "null")
 
-    songs = query.limit(1).execute().data
+    songs = safe_data(
+        query.limit(1),
+        fallback=[],
+        retries=3,
+        delay_seconds=1,
+        operation_name="Find song for comparison",
+    )
 
     if not songs:
         return None
 
-    song = songs[0]
+    song_id = songs[0]["id"]
 
-    takes = (
+    takes = safe_data(
         client
         .table("takes")
         .select("*")
-        .eq("song_id", song["id"])
-        .order("practice_date", desc=False)
-        .order("take_number", desc=False)
-        .execute()
-        .data
-        or []
+        .eq("song_id", song_id)
+        .order("practice_date", desc=True)
+        .order("take_number", desc=True)
+        .limit(2),
+        fallback=[],
+        retries=3,
+        delay_seconds=1,
+        operation_name="Fetch comparison takes",
     )
 
     if len(takes) < 2:
         return None
 
-    previous = takes[-2]
-    latest = takes[-1]
+    latest = takes[0]
+    previous = takes[1]
 
-    def diff(field):
+    def diff(metric):
+        latest_value = latest.get(metric)
+        previous_value = previous.get(metric)
+
+        if latest_value is None or previous_value is None:
+            return None
+
         try:
-            return round(float(latest.get(field) or 0) - float(previous.get(field) or 0), 1)
+            return round(float(latest_value) - float(previous_value), 2)
         except Exception:
-            return 0
+            return None
 
     return {
-        "pitch_accuracy_change": diff("pitch_accuracy_score"),
-        "avg_error_change": diff("avg_error_cents"),
+        "latest": latest,
+        "previous": previous,
+        "score_change": diff("score"),
+        "avg_error_change": diff("avg_error"),
+        "within_30_change": diff("within_30"),
         "wobble_score_change": diff("wobble_score"),
         "stable_percent_change": diff("stable_percent"),
+        "sharp_percent_change": diff("sharp_percent"),
+        "flat_percent_change": diff("flat_percent"),
     }
 
 
 def delete_song(song_id):
+    """
+    Delete song. Related takes/note_stats/pitch_events should cascade if FK cascade is set.
+    """
+
     client = get_client()
 
-    takes = client.table("takes").select("id").eq("song_id", song_id).execute().data or []
-    take_ids = [take["id"] for take in takes]
+    if not song_id:
+        return False
 
-    for take_id in take_ids:
-        try:
-            client.table("note_stats").delete().eq("take_id", take_id).execute()
-        except Exception as exc:
-            print(f"WARNING: note_stats delete skipped: {exc}")
-
-        try:
-            client.table("pitch_events").delete().eq("take_id", take_id).execute()
-        except Exception as exc:
-            print(f"WARNING: pitch_events delete skipped: {exc}")
-
-    client.table("takes").delete().eq("song_id", song_id).execute()
-    client.table("songs").delete().eq("id", song_id).execute()
+    safe_execute(
+        client.table("songs").delete().eq("id", song_id),
+        retries=3,
+        delay_seconds=1,
+        operation_name="Delete song",
+    )
 
     return True
